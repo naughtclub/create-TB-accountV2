@@ -1,0 +1,30 @@
+name: Create TorBox Account
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '4,14,24,34,44,54 * * * *'
+ 
+concurrency:
+  group: create-torbox-account
+  cancel-in-progress: false
+
+jobs:
+  provision-account:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate, verify, and save 1 TorBox account
+        env:
+          TORBOX_POOL_DB_URL: ${{ secrets.TORBOX_POOL_DB_URL }}
+          TORBOX_POOL_DB_ADMIN_KEY: ${{ secrets.TORBOX_POOL_DB_ADMIN_KEY }}
+        run: node scripts/create-torbox-account.mjs

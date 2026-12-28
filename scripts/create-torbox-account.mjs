@@ -31,7 +31,6 @@ function shuffle(arr) {
   return copy;
 }
 
-// Plain lowercase alphanumeric avoids mail-server rejections on underscores/dots
 function generateUsername() {
   const words = [
     'amber', 'cedar', 'coral', 'delta', 'ember', 'flint', 'grove', 'haven',
@@ -125,22 +124,9 @@ async function dbInsertAccount(row) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`Supabase insert failed (${res.status}): ${JSON.stringify(data)}`);
-  return data[0];
-}
-
-async function dbUpdateAccount(accNo, patch) {
-  const res = await fetch(`${DB_URL}/rest/v1/torbox_accounts?acc_no=eq.${accNo}`, {
-    method: 'PATCH',
-    headers: {
-      apikey: DB_KEY,
-      Authorization: `Bearer ${DB_KEY}`,
-      'Content-Type': 'application/json',
-      Prefer: 'return=representation',
-    },
-    body: JSON.stringify({ ...patch, updated_at: new Date().toISOString() }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`Supabase update failed (${res.status}): ${JSON.stringify(data)}`);
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new Error('Supabase insert returned empty response');
+  }
   return data[0];
 }
 
@@ -148,7 +134,7 @@ async function dbUpdateAccount(accNo, patch) {
 // KEYLESS MULTI-PROVIDER MAILBOX ADAPTERS
 // =========================================================================
 
-// 1. GrabMail (grabmail.io, mixozia.com, linqmail.com) - keyless stateless REST
+// 1. GrabMail (grabmail.io, mixozia.com, linqmail.com)
 async function createGrabMailMailbox() {
   const domainsRes = await fetch('https://grabmail.io/api/v1/domains', {
     headers: { Accept: 'application/json', 'User-Agent': UA },
@@ -163,7 +149,6 @@ async function createGrabMailMailbox() {
   const domain = randomChoice(publicDomains);
   const email = `${generateUsername()}@${domain}`;
 
-  // Health-check mailbox endpoint before signing up
   const probe = await fetch(
     `https://grabmail.io/api/v1/mailbox?address=${encodeURIComponent(email)}`,
     { headers: { Accept: 'application/json', 'User-Agent': UA } }
@@ -173,7 +158,7 @@ async function createGrabMailMailbox() {
   return {
     provider: `grabmail:${domain}`,
     email,
-    async waitForVerifyLink(maxAttempts = 25, intervalMs = 3000) {
+    async waitForVerifyLink(maxAttempts = 20, intervalMs = 3000) {
       for (let i = 1; i <= maxAttempts; i++) {
         await sleep(intervalMs);
         const listRes = await fetch(
@@ -200,7 +185,7 @@ async function createGrabMailMailbox() {
   };
 }
 
-// 2. Guerrilla Mail (5 rotating domains sharing the session inbox)
+// 2. Guerrilla Mail (5 rotating domains)
 async function createGuerrillaMailbox() {
   const apiUrl = 'https://api.guerrillamail.com/ajax.php';
   const initRes = await fetch(
@@ -214,7 +199,6 @@ async function createGuerrillaMailbox() {
     throw new Error(`guerrillamail invalid init response: ${JSON.stringify(initData)}`);
   }
 
-  // Extract session cookie so polling stays bound to the exact inbox
   const setCookies = typeof initRes.headers.getSetCookie === 'function'
     ? initRes.headers.getSetCookie()
     : [initRes.headers.get('set-cookie')].filter(Boolean);
@@ -234,7 +218,7 @@ async function createGuerrillaMailbox() {
   return {
     provider: `guerrillamail:${aliasDomain}`,
     email,
-    async waitForVerifyLink(maxAttempts = 25, intervalMs = 3000) {
+    async waitForVerifyLink(maxAttempts = 20, intervalMs = 3000) {
       const headers = {
         'User-Agent': UA,
         ...(cookieHeader ? { Cookie: cookieHeader } : {}),
@@ -250,7 +234,6 @@ async function createGuerrillaMailbox() {
         const list = checkData.list ?? [];
 
         for (const msg of list) {
-          // Skip Guerrilla Mail's built-in welcome message
           if (String(msg.mail_id) === '1' || /guerrillamail/i.test(msg.mail_from ?? '')) continue;
 
           const fetchRes = await fetch(
@@ -268,56 +251,7 @@ async function createGuerrillaMailbox() {
   };
 }
 
-// 3. MeowMail (api.meowmail.in) - keyless inbox creation & reading
-async function createMeowMailMailbox() {
-  const base = 'https://api.meowmail.in/api/v1';
-  const createRes = await fetch(`${base}/inboxes`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
-    body: JSON.stringify({ domain: 'meowmail.in' }),
-  });
-  const created = await createRes.json().catch(() => ({}));
-  const address = created?.data?.address ?? created?.address;
-  if (!createRes.ok || !address) {
-    throw new Error(`meowmail create failed (${createRes.status}): ${JSON.stringify(created)}`);
-  }
-
-  return {
-    provider: 'meowmail.in',
-    email: address,
-    async waitForVerifyLink(maxAttempts = 25, intervalMs = 3000) {
-      for (let i = 1; i <= maxAttempts; i++) {
-        await sleep(intervalMs);
-        const listRes = await fetch(
-          `${base}/inboxes/${encodeURIComponent(address)}/emails`,
-          { headers: { Accept: 'application/json', 'User-Agent': UA } }
-        );
-        if (!listRes.ok) continue;
-        const listJson = await listRes.json().catch(() => ({}));
-        const items = listJson?.data ?? listJson?.emails ?? (Array.isArray(listJson) ? listJson : []);
-
-        for (const item of items) {
-          // Check inline fields first, then fetch full email if needed
-          const inlineLink = extractVerifyLink([item.html ?? '', item.text ?? '', item.body ?? ''].join('\n'));
-          if (inlineLink) return inlineLink;
-
-          if (!item.id) continue;
-          const fullRes = await fetch(`${base}/emails/${encodeURIComponent(item.id)}`, {
-            headers: { Accept: 'application/json', 'User-Agent': UA },
-          });
-          if (!fullRes.ok) continue;
-          const fullJson = await fullRes.json().catch(() => ({}));
-          const msg = fullJson?.data ?? fullJson;
-          const link = extractVerifyLink([msg.html ?? '', msg.text ?? '', msg.body ?? ''].join('\n'));
-          if (link) return link;
-        }
-      }
-      throw new Error('Timed out waiting for verification email on meowmail.in');
-    },
-  };
-}
-
-// 4. mail.tm (kept as fallback whenever their domains are active)
+// 3. mail.tm (fallback whenever domains are active)
 async function createMailTmMailbox() {
   const baseUrl = 'https://api.mail.tm';
   const domainsResp = await fetch(`${baseUrl}/domains`, {
@@ -362,7 +296,7 @@ async function createMailTmMailbox() {
   return {
     provider: `mail.tm:${domain}`,
     email: resolvedAddress,
-    async waitForVerifyLink(maxAttempts = 25, intervalMs = 3000) {
+    async waitForVerifyLink(maxAttempts = 20, intervalMs = 3000) {
       const headers = { Authorization: `Bearer ${mailToken}`, 'User-Agent': UA };
       for (let i = 1; i <= maxAttempts; i++) {
         await sleep(intervalMs);
@@ -387,11 +321,9 @@ async function createMailTmMailbox() {
 }
 
 async function createMailboxWithFallback() {
-  // Shuffle primary keyless providers so accounts spread across multiple domains
   const primary = shuffle([
     { name: 'grabmail', init: createGrabMailMailbox },
     { name: 'guerrillamail', init: createGuerrillaMailbox },
-    { name: 'meowmail', init: createMeowMailMailbox },
   ]);
   const providers = [...primary, { name: 'mail.tm', init: createMailTmMailbox }];
 
@@ -410,8 +342,6 @@ async function createMailboxWithFallback() {
 // =========================================================================
 // MAIN FLOW
 // =========================================================================
-let savedAccNo = null;
-
 try {
   const runnerIp = await getRunnerIp();
   console.log(`Runner IP: ${runnerIp ?? 'unknown'}`);
@@ -431,17 +361,7 @@ try {
     throw new Error(`TorBox signup failed (${signupRes.status}): ${JSON.stringify(signupData)}`);
   }
 
-  const inserted = await dbInsertAccount({
-    email: mailbox.email,
-    password: torboxPassword,
-    status: 'pending',
-    signup_method: 'supabase_direct',
-    email_provider: mailbox.provider,
-    runner_ip: runnerIp,
-  });
-  savedAccNo = inserted.acc_no;
-  console.log(`Saved pending row acc_no=${savedAccNo}. Waiting for verification email...`);
-
+  console.log('Signup accepted. Waiting for verification email...');
   const verifyUrl = await mailbox.waitForVerifyLink();
   const verifyRes = await fetch(verifyUrl, {
     method: 'GET',
@@ -470,21 +390,23 @@ try {
 
   const expiresAt = Date.now() + ((loginRes.expires_in ?? 3600) - 180) * 1000;
 
-  await dbUpdateAccount(savedAccNo, {
+  const inserted = await dbInsertAccount({
+    email: mailbox.email,
+    password: torboxPassword,
     torbox_user_id: meRes.data.id,
     torbox_auth_id: meRes.data.auth_id ?? null,
     access_token: loginRes.access_token,
     refresh_token: loginRes.refresh_token ?? null,
     token_expires_at: expiresAt,
     status: 'active',
+    signup_method: 'supabase_direct',
+    email_provider: mailbox.provider,
+    runner_ip: runnerIp,
     last_error: null,
   });
 
-  console.log(`Success! acc_no=${savedAccNo} | torbox_user_id=${meRes.data.id} | provider=${mailbox.provider} | email=${mailbox.email}`);
+  console.log(`Success! acc_no=${inserted.acc_no} | torbox_user_id=${meRes.data.id} | provider=${mailbox.provider} | email=${mailbox.email}`);
 } catch (err) {
   console.error('Error:', err.message);
-  if (savedAccNo) {
-    await dbUpdateAccount(savedAccNo, { status: 'disabled', last_error: err.message }).catch(() => {});
-  }
   process.exit(1);
 }

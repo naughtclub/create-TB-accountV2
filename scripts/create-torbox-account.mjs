@@ -9,12 +9,11 @@ const DB_KEY = process.env.TORBOX_POOL_DB_ADMIN_KEY?.trim();
 if (!DB_URL || !DB_KEY) {
   console.error('Missing TORBOX_POOL_DB_URL or TORBOX_POOL_DB_ADMIN_KEY');
   process.exit(1);
-} 
+}
 
 const TORBOX_SUPABASE_REF = 'bejxfytknnkoegtteuzs';
 const TORBOX_SUPABASE_AUTH = `https://${TORBOX_SUPABASE_REF}.supabase.co/auth/v1`;
 const TORBOX_API = 'https://api.torbox.app/v1/api';
-const MAIL_API = 'https://api.mail.tm';
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -55,6 +54,21 @@ function generatePassword(length = 18) {
     [chars[i], chars[j]] = [chars[j], chars[i]];
   }
   return chars.join('');
+}
+
+function extractVerifyLink(raw, { decodeQuotedPrintable = false } = {}) {
+  if (!raw) return null;
+  let cleaned = String(raw);
+  if (decodeQuotedPrintable) {
+    cleaned = cleaned
+      .replace(/=\r?\n/g, '')
+      .replace(/=([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  }
+  cleaned = cleaned.replace(/&amp;/g, '&');
+  const match = cleaned.match(
+    /https:\/\/(?:[^\s"'<>]*awstrack\.me\/L0\/[^\s"'<>]+|bejxfytknnkoegtteuzs\.supabase\.co\/auth\/v1\/verify[^\s"'<>]+)/i
+  );
+  return match ? match[0] : null;
 }
 
 function findSupabaseAnonJwt(text) {
@@ -128,65 +142,201 @@ async function dbUpdateAccount(accNo, patch) {
   return data[0];
 }
 
-async function createMailbox() {
-  const domainsRes = await fetch(`${MAIL_API}/domains`).then((r) => r.json());
-  const activeDomains = (domainsRes['hydra:member'] ?? []).filter((d) => d.isActive !== false);
-  if (activeDomains.length === 0) throw new Error('No active mail.tm domains available');
+// =========================================================================
+// MULTI-PROVIDER TEMP MAIL FALLBACKS
+// =========================================================================
+
+// Provider 1 & 2: mail.tm and mail.gw (identical Hydra REST API)
+async function createHydraMailbox(providerName, baseUrl) {
+  const domainsResp = await fetch(`${baseUrl}/domains`, {
+    headers: { Accept: 'application/ld+json, application/json', 'User-Agent': UA },
+  });
+  if (!domainsResp.ok) {
+    throw new Error(`${providerName} /domains HTTP ${domainsResp.status}`);
+  }
+  const domainsJson = await domainsResp.json().catch(() => ({}));
+  const rawList = Array.isArray(domainsJson) ? domainsJson : domainsJson['hydra:member'] ?? [];
+  const activeDomains = rawList.filter((d) => d?.domain && d.isActive !== false);
+  if (activeDomains.length === 0) {
+    throw new Error(`${providerName} returned 0 active domains`);
+  }
 
   const domain = randomChoice(activeDomains).domain;
   const email = `${generateUsername()}@${domain}`;
   const mailPassword = crypto.randomBytes(12).toString('hex');
 
-  const createRes = await fetch(`${MAIL_API}/accounts`, {
+  const createRes = await fetch(`${baseUrl}/accounts`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
     body: JSON.stringify({ address: email, password: mailPassword }),
   });
   const created = await createRes.json().catch(() => ({}));
   if (!createRes.ok) {
-    throw new Error(`mail.tm account create failed (${createRes.status}): ${JSON.stringify(created)}`);
+    throw new Error(`${providerName} /accounts failed (${createRes.status}): ${JSON.stringify(created)}`);
   }
 
   const resolvedAddress = created.address || email;
 
+  let mailToken = null;
   let lastErr = null;
   for (let attempt = 1; attempt <= 4; attempt++) {
     await sleep(1500 * attempt);
-    const tokenRes = await fetch(`${MAIL_API}/token`, {
+    const tokenRes = await fetch(`${baseUrl}/token`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
       body: JSON.stringify({ address: resolvedAddress, password: mailPassword }),
     });
     const tokenData = await tokenRes.json().catch(() => ({}));
     if (tokenRes.ok && tokenData.token) {
-      return { email: resolvedAddress, mailToken: tokenData.token };
+      mailToken = tokenData.token;
+      break;
     }
     lastErr = tokenData;
   }
 
-  throw new Error(`mail.tm token failed after retries: ${JSON.stringify(lastErr)}`);
+  if (!mailToken) {
+    throw new Error(`${providerName} /token failed: ${JSON.stringify(lastErr)}`);
+  }
+
+  return {
+    provider: providerName,
+    email: resolvedAddress,
+    async waitForVerifyLink(maxAttempts = 25, intervalMs = 3000) {
+      const headers = { Authorization: `Bearer ${mailToken}`, 'User-Agent': UA };
+      for (let i = 1; i <= maxAttempts; i++) {
+        await sleep(intervalMs);
+        const listRes = await fetch(`${baseUrl}/messages`, { headers });
+        if (!listRes.ok) continue;
+        const list = await listRes.json().catch(() => ({}));
+        const messages = Array.isArray(list) ? list : list['hydra:member'] ?? [];
+
+        for (const msg of messages) {
+          const full = await fetch(`${baseUrl}/messages/${msg.id}`, { headers })
+            .then((r) => r.json())
+            .catch(() => null);
+          if (!full) continue;
+          const htmlParts = Array.isArray(full.html) ? full.html : [full.html ?? ''];
+          const link = extractVerifyLink([...htmlParts, full.text ?? ''].join('\n'));
+          if (link) return link;
+        }
+      }
+      throw new Error(`Timed out waiting for verification email on ${providerName}`);
+    },
+  };
 }
 
-async function waitForVerificationLink(mailToken, maxAttempts = 25, intervalMs = 3000) {
-  const headers = { Authorization: `Bearer ${mailToken}` };
-  for (let i = 1; i <= maxAttempts; i++) {
-    await sleep(intervalMs);
-    const list = await fetch(`${MAIL_API}/messages`, { headers }).then((r) => r.json());
-    const messages = list['hydra:member'] ?? [];
+// Provider 3: tempmail.lol v2 API
+async function createTempMailLolMailbox() {
+  const res = await fetch('https://api.tempmail.lol/v2/inbox/create', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
+    body: JSON.stringify({}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.address || !data.token) {
+    throw new Error(`tempmail.lol create failed (${res.status}): ${JSON.stringify(data)}`);
+  }
 
-    for (const msg of messages) {
-      const full = await fetch(`${MAIL_API}/messages/${msg.id}`, { headers }).then((r) => r.json());
-      const body = [...(full.html ?? []), full.text ?? ''].join('\n').replace(/&amp;/g, '&');
-      const match = body.match(
-        /https:\/\/(?:[^\s"'<>]*awstrack\.me\/L0\/[^\s"'<>]+|bejxfytknnkoegtteuzs\.supabase\.co\/auth\/v1\/verify[^\s"'<>]+)/i
-      );
-      if (match) return match[0];
+  const { address, token } = data;
+
+  return {
+    provider: 'tempmail.lol',
+    email: address,
+    async waitForVerifyLink(maxAttempts = 25, intervalMs = 3000) {
+      for (let i = 1; i <= maxAttempts; i++) {
+        await sleep(intervalMs);
+        const pollRes = await fetch(
+          `https://api.tempmail.lol/v2/inbox?token=${encodeURIComponent(token)}`,
+          { headers: { 'User-Agent': UA } }
+        );
+        if (!pollRes.ok) continue;
+        const inbox = await pollRes.json().catch(() => ({}));
+        const emails = inbox.emails ?? inbox.email ?? [];
+        for (const msg of emails) {
+          const link = extractVerifyLink([msg.html ?? '', msg.body ?? '', msg.text ?? ''].join('\n'));
+          if (link) return link;
+        }
+      }
+      throw new Error('Timed out waiting for verification email on tempmail.lol');
+    },
+  };
+}
+
+// Provider 4: maildrop.cc GraphQL API
+async function createMaildropMailbox() {
+  const endpoint = 'https://api.maildrop.cc/graphql';
+  const gql = async (query, variables = {}) => {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
+      body: JSON.stringify({ query, variables }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.errors) {
+      throw new Error(`maildrop.cc GraphQL error (${res.status}): ${JSON.stringify(json.errors ?? json)}`);
+    }
+    return json.data;
+  };
+
+  // Health-check before signing up
+  await gql('query { ping(message: "ok") }');
+
+  const mailbox = generateUsername().replace(/[^a-z0-9_-]/gi, '').toLowerCase();
+  const email = `${mailbox}@maildrop.cc`;
+
+  return {
+    provider: 'maildrop.cc',
+    email,
+    async waitForVerifyLink(maxAttempts = 25, intervalMs = 3000) {
+      for (let i = 1; i <= maxAttempts; i++) {
+        await sleep(intervalMs);
+        const inboxData = await gql(
+          'query ($mailbox: String!) { inbox(mailbox: $mailbox) { id } }',
+          { mailbox }
+        ).catch(() => null);
+        const items = inboxData?.inbox ?? [];
+        for (const item of items) {
+          const msgData = await gql(
+            'query ($mailbox: String!, $id: String!) { message(mailbox: $mailbox, id: $id) { html data } }',
+            { mailbox, id: item.id }
+          ).catch(() => null);
+          const msg = msgData?.message;
+          if (!msg) continue;
+          const link =
+            extractVerifyLink(msg.html) ||
+            extractVerifyLink(msg.data, { decodeQuotedPrintable: true });
+          if (link) return link;
+        }
+      }
+      throw new Error('Timed out waiting for verification email on maildrop.cc');
+    },
+  };
+}
+
+async function createMailboxWithFallback() {
+  const providers = [
+    { name: 'mail.tm', init: () => createHydraMailbox('mail.tm', 'https://api.mail.tm') },
+    { name: 'mail.gw', init: () => createHydraMailbox('mail.gw', 'https://api.mail.gw') },
+    { name: 'tempmail.lol', init: () => createTempMailLolMailbox() },
+    { name: 'maildrop.cc', init: () => createMaildropMailbox() },
+  ];
+
+  const failures = [];
+  for (const p of providers) {
+    try {
+      const box = await p.init();
+      return box;
+    } catch (err) {
+      console.warn(`Provider ${p.name} skipped: ${err.message}`);
+      failures.push(`${p.name}: ${err.message}`);
     }
   }
-  throw new Error('Timed out waiting for TorBox confirmation email');
+  throw new Error(`All email providers failed -> ${failures.join(' | ')}`);
 }
 
-// --- Main Flow ---
+// =========================================================================
+// MAIN FLOW
+// =========================================================================
 let savedAccNo = null;
 
 try {
@@ -194,14 +344,14 @@ try {
   console.log(`Runner IP: ${runnerIp ?? 'unknown'}`);
 
   const anonKey = await fetchTorBoxAnonKey();
-  const { email, mailToken } = await createMailbox();
+  const mailbox = await createMailboxWithFallback();
   const torboxPassword = generatePassword(18);
-  console.log(`Inbox ready: ${email}`);
+  console.log(`Inbox ready (${mailbox.provider}): ${mailbox.email}`);
 
   const signupRes = await fetch(`${TORBOX_SUPABASE_AUTH}/signup`, {
     method: 'POST',
     headers: { apikey: anonKey, 'Content-Type': 'application/json', 'User-Agent': UA },
-    body: JSON.stringify({ email, password: torboxPassword }),
+    body: JSON.stringify({ email: mailbox.email, password: torboxPassword }),
   });
   const signupData = await signupRes.json().catch(() => ({}));
   if (!signupRes.ok) {
@@ -209,17 +359,17 @@ try {
   }
 
   const inserted = await dbInsertAccount({
-    email,
+    email: mailbox.email,
     password: torboxPassword,
     status: 'pending',
     signup_method: 'supabase_direct',
-    email_provider: 'mail.tm',
+    email_provider: mailbox.provider,
     runner_ip: runnerIp,
   });
   savedAccNo = inserted.acc_no;
   console.log(`Saved pending row acc_no=${savedAccNo}. Waiting for verification email...`);
 
-  const verifyUrl = await waitForVerificationLink(mailToken);
+  const verifyUrl = await mailbox.waitForVerifyLink();
   const verifyRes = await fetch(verifyUrl, {
     method: 'GET',
     redirect: 'follow',
@@ -230,7 +380,7 @@ try {
   const loginRes = await fetch(`${TORBOX_SUPABASE_AUTH}/token?grant_type=password`, {
     method: 'POST',
     headers: { apikey: anonKey, 'Content-Type': 'application/json', 'User-Agent': UA },
-    body: JSON.stringify({ email, password: torboxPassword }),
+    body: JSON.stringify({ email: mailbox.email, password: torboxPassword }),
   }).then((r) => r.json());
 
   if (!loginRes.access_token) {
@@ -257,7 +407,7 @@ try {
     last_error: null,
   });
 
-  console.log(`Success! acc_no=${savedAccNo} | torbox_user_id=${meRes.data.id} | email=${email}`);
+  console.log(`Success! acc_no=${savedAccNo} | torbox_user_id=${meRes.data.id} | provider=${mailbox.provider} | email=${mailbox.email}`);
 } catch (err) {
   console.error('Error:', err.message);
   if (savedAccNo) {
